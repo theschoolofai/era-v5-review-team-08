@@ -7,10 +7,11 @@
 #   V5_RUN_ID     run name;  V5_NGPU  GPUs (default 8);  V5_SHARDS_FIRST  shard files needed before step 1 (default: all .json + .idx.npy + 2 payloads per group)
 #   V5_TRAIN_CMD  the v5prod entry inside the container (OPEN ITEM: v5/run.py). Contract: torchrun-launched; resumes by itself through Checkpointer.restore (newest committed
 #                 checkpoint under /ckpt, any world size: X38 logical view); prints FIRST_STEP_DONE after step 1; on SIGTERM saves and exits 75 (EXIT_RETRY).
+#   V5_PRODUCTION, TOKENIZER_SHA, DICTIONARY_SHA  required, and passed to the trainer as the node has them (era-v5-lab #1824); with V5_PRODUCTION=1 the ckpt library refuses unset or short hashes.
 set -uo pipefail
 LOG=/var/log/v5_launch.log; T0=$(date +%s.%N)
 ph() { printf 'T+%6.1fs %s\n' "$(echo "$(date +%s.%N) - $T0" | bc)" "$*" | tee -a "$LOG"; }
-: "${V5_IMAGE:?}" "${V5_BUCKET:?}" "${V5_RUN_ID:?}" "${V5_TRAIN_CMD:?}"; NGPU=${V5_NGPU:-8}
+: "${V5_IMAGE:?}" "${V5_BUCKET:?}" "${V5_RUN_ID:?}" "${V5_TRAIN_CMD:?}" "${V5_PRODUCTION:?}" "${TOKENIZER_SHA:?}" "${DICTIONARY_SHA:?}"; NGPU=${V5_NGPU:-8}
 NV=/mnt/nvme; [ -d "$NV" ] || NV=/var/lib/v5; mkdir -p "$NV/shards" "$NV/ckpt" "$NV/run"
 ph "start (instance up)"
 nvidia-smi -L >/dev/null 2>&1 && ph "gpus: $(nvidia-smi -L | wc -l) x $(nvidia-smi --query-gpu=name --format=csv,noheader | head -1)" || { ph "NO GPU / driver missing"; exit 3; }
@@ -28,6 +29,7 @@ docker run --rm --gpus all "$V5_IMAGE" python -m v5.selfcheck --gpu >"$NV/run/se
 while [ ! -f "$NV/run/ckpt.done" ] || [ ! -f "$NV/run/shards.done" ]; do sleep 0.5; done; ph "inputs ready, starting trainer"
 docker rm -f v5train >/dev/null 2>&1
 docker run -d --name v5train --gpus all --ipc=host --shm-size=16g --ulimit memlock=-1 -e V5_CORPUS_V1=/data/shards -e V5_EVENTS_DIR=/workspace/run/events -e V5_SIGTERM_BUDGET_S=100 \
+  -e V5_PRODUCTION -e TOKENIZER_SHA -e DICTIONARY_SHA \
   -v "$NV/shards:/data/shards:ro" -v "$NV/ckpt:/ckpt" -v "$NV/run:/workspace/run" \
   "$V5_IMAGE" torchrun --standalone --shutdown-timeout 110 --nproc_per_node "$NGPU" $V5_TRAIN_CMD --ckpt-local /ckpt --ckpt-remote "$V5_BUCKET/ckpt" --run-id "$V5_RUN_ID" >/dev/null
 # spot notice (2 min): SIGTERM -> the trainer saves (SigtermFlag) and the library uploads before exit; then stop
