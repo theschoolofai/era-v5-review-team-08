@@ -26,16 +26,30 @@ if docker image inspect "$V5_IMAGE" >/dev/null 2>&1; then ph "image present (pre
 [ -n "${PULL:-}" ] && wait "$PULL" && ph "image pulled"
 docker run --rm --gpus all "$V5_IMAGE" python -m v5.selfcheck --gpu >"$NV/run/selfcheck.log" 2>&1 && ph "selfcheck ok" || { ph "SELFCHECK FAILED"; tee -a "$LOG" < "$NV/run/selfcheck.log"; exit 4; }
 while [ ! -f "$NV/run/ckpt.done" ] || [ ! -f "$NV/run/shards.done" ]; do sleep 0.5; done; ph "inputs ready, starting trainer"
-docker rm -f v5train >/dev/null 2>&1
-docker run -d --name v5train --gpus all --ipc=host --shm-size=16g --ulimit memlock=-1 -e V5_CORPUS_V1=/data/shards -e V5_EVENTS_DIR=/workspace/run/events -e V5_SIGTERM_BUDGET_S=100 \
+docker rm -f v5train >/dev/null 2>&1; rmdir "$NV/run/term.sent" 2>/dev/null
+docker run -d --name v5train --gpus all --ipc=host --shm-size=16g --ulimit memlock=-1 -e V5_CORPUS_V1=/data/shards -e V5_EVENTS_DIR=/workspace/run/events -e V5_SIGTERM_BUDGET_S=90 -e V5_FINAL_CHECKPOINT_TIMEOUT_S=90 -e V5_VERIFY_MODE="${V5_VERIFY_MODE:-head}" \
   -v "$NV/shards:/data/shards:ro" -v "$NV/ckpt:/ckpt" -v "$NV/run:/workspace/run" \
-  "$V5_IMAGE" torchrun --standalone --shutdown-timeout 110 --nproc_per_node "$NGPU" $V5_TRAIN_CMD --ckpt-local /ckpt --ckpt-remote "$V5_BUCKET/ckpt" --run-id "$V5_RUN_ID" >/dev/null
+  "$V5_IMAGE" torchrun --standalone --shutdown-timeout 100 --nproc_per_node "$NGPU" $V5_TRAIN_CMD --ckpt-local /ckpt --ckpt-remote "$V5_BUCKET/ckpt" --run-id "$V5_RUN_ID" >/dev/null
 # spot notice (2 min): SIGTERM -> the trainer saves (SigtermFlag) and the library uploads before exit; then stop
-# CRITIQUE3-infra P0.4 (H3): torchrun waits 110 s (was the 30 s default) before SIGKILL; the trainer waits at most V5_SIGTERM_BUDGET_S = 100 s for the upload
+# CRITIQUE3-infra P0.4 (H3): torchrun waits 100 s (was the 30 s default) before SIGKILL; the trainer waits at most V5_SIGTERM_BUDGET_S = 90 s for the upload
 # (head verify; the full byte check happens at restore). A SIGTERM save is still best effort at Stage 1 size: keep interval saves frequent.
+# V5_VERIFY_MODE=head (#2049, lab PR #2273): each commit compares the SHA-256 S3 kept at upload instead of downloading the whole
+# checkpoint again; restore still downloads and hashes every file. The node sends head; an operator's full is kept.
+# Both stop budgets are 90 s: V5_SIGTERM_BUDGET_S for the production trainer, V5_FINAL_CHECKPOINT_TIMEOUT_S for the lab's train_week2.py
+# (its default is 600 s, longer than the Spot notice).
+# All of it fits in the ~120 s Spot notice: up to 5 s to see it, 100 s here, node_agent.py SIGKILL at V5_STOP_DEADLINE_S=102, then the record upload.
+# The container is not in this script's process group, so a SIGTERM to the script (node_agent.py) is forwarded to it. Both watchers may see the
+# notice: mkdir is atomic, so the trainer gets SIGTERM once.
+term_trainer() { mkdir "$NV/run/term.sent" 2>/dev/null || return 0; ph "$1: SIGTERM to trainer"; docker kill -s TERM v5train >/dev/null 2>&1; }
+trap 'term_trainer "SIGTERM to launcher"' TERM
 ( while sleep 5; do
     TOK=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
-    curl -sf -H "X-aws-ec2-metadata-token: $TOK" http://169.254.169.254/latest/meta-data/spot/instance-action >/dev/null && { ph "SPOT NOTICE: SIGTERM to trainer"; docker kill -s TERM v5train; docker wait v5train; break; }
+    curl -sf -H "X-aws-ec2-metadata-token: $TOK" http://169.254.169.254/latest/meta-data/spot/instance-action >/dev/null && { term_trainer "SPOT NOTICE"; break; }
   done ) &
-timeout 900 bash -c "docker logs -f v5train 2>&1 | grep -m1 FIRST_STEP_DONE" >/dev/null && ph "first step at T+$(printf '%.0f' "$(echo "$(date +%s.%N) - $T0" | bc)") s" || ph "NO FIRST STEP within 900 s"
-docker logs -f v5train 2>&1 | tee -a "$NV/run/train.log"
+# first-step report in the background: timeout runs in its own process group, so a SIGTERM to this script's group would not end it,
+# and the trap above would wait for it (up to 900 s) before the trainer heard of a notice before step 1
+( timeout 900 bash -c "docker logs -f v5train 2>&1 | grep -m1 FIRST_STEP_DONE" >/dev/null && ph "first step at T+$(printf '%.0f' "$(echo "$(date +%s.%N) - $T0" | bc)") s" || ph "NO FIRST STEP within 900 s" ) &
+# exit with the trainer's code (75 retry, 78 hold, ...), which spot_launch.py supervise reads; a SIGTERM ends a wait early, so wait again
+docker logs -f v5train 2>&1 | tee -a "$NV/run/train.log" &
+for _ in 1 2 3; do CODE=$(docker wait v5train 2>/dev/null); [ -n "$CODE" ] && break; sleep 1; done
+exit "${CODE:-1}"
